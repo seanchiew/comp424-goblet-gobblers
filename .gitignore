@@ -1,0 +1,27 @@
+# Development environments (recreate with Python 3.11)
+.venv/
+venv/
+env/
+
+# Generated Python files and test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local scratch files, profiling, and generated compiler outputs
+tmp/
+*.prof
+*.lock
+*.log
+*.aux
+*.toc
+*.out
+*.synctex.gz
+.DS_Store
+Thumbs.db
+
+# Duplicate PDF build directory (tracked final PDF lives under report/)
+output/
