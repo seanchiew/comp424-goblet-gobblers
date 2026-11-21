@@ -3,16 +3,27 @@ from store import register_agent
 from helpers import Move, LINES, get_valid_moves
 import constants
 
+_MATE = 100000
 
 @register_agent("student_agent")
 class StudentAgent(Agent):
     def __init__(self):
         super().__init__()
         self.name = "StudentAgent"
+        self.use_ordering = True
+        self.use_history = True
+        self.use_killers = True
         self.eval_style = "mobility"
+        self.lazy_generate = True
+        self.lazy_pv = True
+        self.use_eval_cache = True
         self.eval_cache = {}
+        self.eval_cache_hits = 0
+        self.history = [[0] * 1536 for _ in range(3)]
+        self.killers = {}
         self.tt = {}
         self.pv_moves = {}
+        self.generated = 0
 
     def _setup(self, board):
         self.allow_moves = constants.ALLOW_MOVES
@@ -160,6 +171,19 @@ class StudentAgent(Agent):
                         return move
         return None
 
+
+    def _evaluate(self, state, player, view):
+        if not self.use_eval_cache:
+            return self._static_evaluate(state, player, view)
+        value = self.eval_cache.get(state)
+        if value is None:
+            value = self._static_evaluate(state, 1, view)
+            if len(self.eval_cache) < 50000:
+                self.eval_cache[state] = value
+        else:
+            self.eval_cache_hits += 1
+        return value if player == 1 else -value
+
     def _static_evaluate(self, state, player, view):
         """Visible control, reserve flexibility, and coverable line potential."""
         if self.eval_style:
@@ -226,6 +250,82 @@ class StudentAgent(Agent):
     def _check_time(self):
         """placeholder for time-limit enforcement during search integration"""
         pass
+
+    def _ordered(self, state, player, view, preferred):
+        moves = self._moves(state, player, view)
+        self.generated += len(moves)
+        children = []
+        for move in moves:
+            child = self._play(state, player, move)
+            child_view = self._view(child)
+            score = self._evaluate(child, player, child_view) if self.use_ordering else 0
+            if move == preferred:
+                score += 10 * _MATE
+            children.append((score, move, child, child_view))
+        if self.use_ordering or preferred is not None:
+            children.sort(key=lambda item: item[0], reverse=True)
+        return children
+
+
+
+    def _move_order(self, state, player, view, preferred, ply):
+        """Order integer moves; construct and evaluate children only on demand."""
+        if self.lazy_generate and self.use_ordering and self.lazy_pv:
+            # A cutoff after a cached/killer move needs no remaining move list.
+            yielded = set()
+            for move in (preferred,) + tuple(self.killers.get(ply, ()) if self.use_killers else ()):
+                if move is not None and move not in yielded and self._legal_code(state, player, view, move):
+                    yielded.add(move)
+                    self.generated += 1
+                    yield move
+        else:
+            yielded = set()
+        moves = self._moves(state, player, view)
+        if yielded:
+            moves = [move for move in moves if move not in yielded]
+        self.generated += len(moves)
+        if not self.use_ordering:
+            if preferred in moves:
+                moves.remove(preferred)
+                moves.insert(0, preferred)
+            yield from moves
+            return
+        killers = self.killers.get(ply, ()) if self.use_killers else ()
+        if self.lazy_pv:
+            for move in (preferred,) + tuple(killers):
+                if move is not None and move in moves:
+                    moves.remove(move)
+                    yield move
+        history = self.history[player]
+        own, enemy = view[player - 1], view[2 - player]
+        weights = self.cell_weights
+        offset = (player - 1) * 3
+        scored = []
+        for move in moves:
+            if move == preferred:
+                score = 10000000
+            elif move in killers:
+                score = 5000000 - killers.index(move)
+            else:
+                src, dest, size = move & 31, (move >> 5) & 15, move >> 9
+                dest_bit = 1 << dest
+                score = history[move] if self.use_history else 0
+                score += 16 * weights[dest] + (80 if src == 16 else -16 * weights[src])
+                score += 256 if enemy & dest_bit else (-100 if own & dest_bit else 0)
+                score -= size * 4
+                if src != 16:
+                    source = 1 << src
+                    for below in range(size - 1, -1, -1):
+                        if state[offset + below] & source:
+                            score += 128
+                            break
+                        if state[3 - offset + below] & source:
+                            score -= 192
+                            break
+            scored.append((score, move))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        for _, move in scored:
+            yield move
 
     def _legal_code(self, state, player, view, move):
         src, dest, size = move & 31, (move >> 5) & 15, move >> 9
