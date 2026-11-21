@@ -160,6 +160,37 @@ class StudentAgent(Agent):
                         return move
         return None
 
+    def _static_evaluate(self, state, player, view):
+        """Visible control, reserve flexibility, and coverable line potential."""
+        if self.eval_style:
+            return EVALUATIONS[self.eval_style](state, player, view, self.lines, self.win_length)
+        one, two = view[:2]
+        score = 16 * (one.bit_count() - two.bit_count())
+        score += 5 * ((state[1] & view[2][2]).bit_count() -
+                      (state[4] & view[2][2]).bit_count())
+        score += 12 * (state[2].bit_count() - state[5].bit_count())
+        score += (2 * (state[6] - state[9]) + 7 * (state[7] - state[10]) +
+                  14 * (state[8] - state[11]))
+        weights = (0, 5, 28, 140, 1600)
+        for line in self.lines:
+            n1, n2 = (one & line).bit_count(), (two & line).bit_count()
+            if not line & state[5]:
+                score += weights[n1] // (1 + 2 * n2)
+            if not line & state[2]:
+                score -= weights[n2] // (1 + 2 * n1)
+        return score if player == 1 else -score
+
+    def _threat_targets(self, view, player):
+        own = view[player - 1]
+        if own.bit_count() < self.win_length - 1:
+            return 0
+        targets = 0
+        for line in self.lines:
+            missing = line & ~own
+            if missing and not missing & (missing - 1):
+                targets |= missing
+        return targets & view[2][2]
+
     def _forced_fork(self, state, player, view, ply):
         """Prove a win after at most one opponent reply and our next move.
 
@@ -218,3 +249,165 @@ class StudentAgent(Agent):
             if candidate in legal:
                 return candidate
         return legal[0]
+
+def _can_fill(missing, line, sources, reserves, destinations, friendly_under):
+    """Cheap near-line feasibility, excluding moves that vacate that line.
+
+This deliberately does not claim a winning move: lifting a source outside
+the line might uncover an opposing win. The search must verify the complete
+move with the actual opponent-first terminal rule.
+    """
+    for size in (2, 1, 0):
+        if missing & destinations[size]:
+            if reserves[size]:
+                return True
+            if sources[size] & (~line | friendly_under[size]):
+                return True
+    return False
+
+def _score(state, player, view, lines, win_length, style):
+    a, b, c, d, e, f, rs, rm, rl, os, om, ol = state
+    one, two, destinations = view
+    empty, no_medium, no_large = destinations
+    small1, medium1 = a & no_medium, b & no_large
+    small2, medium2 = d & no_medium, e & no_large
+    if constants.ALLOW_MOVES:
+        sources1, sources2 = (small1, medium1, c), (small2, medium2, f)
+    else:
+        sources1 = sources2 = (0, 0, 0)
+    reserve1, reserve2 = (rs, rm, rl), (os, om, ol)
+    largest1 = (2 if rl or sources1[2] else
+                1 if rm or sources1[1] else 0 if rs or sources1[0] else -1)
+    largest2 = (2 if ol or sources2[2] else
+                1 if om or sources2[1] else 0 if os or sources2[0] else -1)
+    reachable1 = destinations[largest1] if largest1 >= 0 else 0
+    reachable2 = destinations[largest2] if largest2 >= 0 else 0
+
+    # A friendly under-piece lets a top piece move within a line while
+    # preserving ownership of its source. A medium hides a small; a large
+    # exposes a medium first, or a small only if neither medium is present.
+    mediums = b | e
+    friendly1 = (0, a, b | (a & ~mediums))
+    friendly2 = (0, d, e | (d & ~mediums))
+    reveal2 = (medium1 & d) | (c & (e | (d & ~mediums)))
+    reveal1 = (medium2 & a) | (f & (b | (a & ~mediums)))
+
+    if style == 0:  # Balanced: feasible lines and durable control.
+        visible_weight, medium_weight, large_weight = 14, 6, 16
+        reserve_weights, secure_weight = (2, 6, 13), 5
+        weights = (0, 5, 30, 165, 2200) if win_length == 4 else (0, 12, 150, 2200)
+        threat_weight, fork_weight, risk_weight = 22, 70, 20
+    elif style == 1:  # Pressure: strong line acceleration, less reserve hoarding.
+        visible_weight, medium_weight, large_weight = 9, 5, 15
+        reserve_weights, secure_weight = (1, 4, 9), 3
+        weights = (0, 4, 38, 235, 3000) if win_length == 4 else (0, 10, 215, 3000)
+        threat_weight, fork_weight, risk_weight = 30, 125, 12
+    else:  # Mobility: exposed control, usable sources and exposure-risk penalties.
+        visible_weight, medium_weight, large_weight = 14, 5, 15
+        reserve_weights, secure_weight = (2, 7, 14), 7
+        weights = (0, 5, 27, 145, 2200) if win_length == 4 else (0, 10, 135, 2200)
+        threat_weight, fork_weight, risk_weight = 18, 55, 34
+
+    score = visible_weight * (one.bit_count() - two.bit_count())
+    score += medium_weight * (medium1.bit_count() - medium2.bit_count())
+    score += large_weight * (c.bit_count() - f.bit_count())
+    score += (reserve_weights[0] * (rs - os) + reserve_weights[1] * (rm - om)
+              + reserve_weights[2] * (rl - ol))
+    score += secure_weight * ((one & ~reachable2).bit_count()
+                              - (two & ~reachable1).bit_count())
+
+    threats1 = threats2 = risk1 = risk2 = 0
+    # A shared coverable owned cell can neutralize several apparent threats
+    # in one action. Do not give that pattern the full distinct-target bonus.
+    common1, common2 = one & reachable2, two & reachable1
+    for line in lines:
+        own1, own2 = one & line, two & line
+        n1, n2 = own1.bit_count(), own2.bit_count()
+        # A blocker only counts as coverable if this player has an accessible
+        # piece large enough. This is optimistic about pins, not a proof.
+        if not own2 & ~reachable1:
+            score += weights[n1] // (1 + 2 * n2)
+        if not own1 & ~reachable2:
+            score -= weights[n2] // (1 + 2 * n1)
+
+        if n1 == win_length - 1:
+            missing = line & ~one
+            if missing & reveal1:
+                risk2 |= missing
+            if _can_fill(missing, line, sources1, reserve1, destinations, friendly1):
+                threats1 |= missing
+                common1 &= line
+        if n2 == win_length - 1:
+            missing = line & ~two
+            if missing & reveal2:
+                risk1 |= missing
+            if _can_fill(missing, line, sources2, reserve2, destinations, friendly2):
+                threats2 |= missing
+                common2 &= line
+
+    count1, count2 = threats1.bit_count(), threats2.bit_count()
+    score += threat_weight * (count1 - count2)
+    if count1 > 1:
+        score += fork_weight * (count1 - 1) // (3 if common1 else 1)
+    if count2 > 1:
+        score -= fork_weight * (count2 - 1) // (3 if common2 else 1)
+    score += risk_weight * (risk2.bit_count() - risk1.bit_count())
+
+    if style == 2:
+        # Exact raw legal-move count, not safe mobility: a risky source may
+        # still move if its destination repairs the revealed opposing line.
+        for size in range(3):
+            count = destinations[size].bit_count()
+            score += count * (int(bool(reserve1[size])) + sources1[size].bit_count()
+                              - int(bool(reserve2[size])) - sources2[size].bit_count())
+    return score if player == 1 else -score
+
+def balanced(state, player, view, lines, win_length):
+    return _score(state, player, view, lines, win_length, 0)
+
+
+def pressure(state, player, view, lines, win_length):
+    return _score(state, player, view, lines, win_length, 1)
+
+
+def mobility(state, player, view, lines, win_length):
+    return _score(state, player, view, lines, win_length, 2)
+
+
+def feasible_fast(state, player, view, lines, win_length):
+    """Low-cost ablation: size-aware feasibility without fork/pin bookkeeping."""
+    a, b, c, d, e, f, rs, rm, rl, os, om, ol = state
+    one, two, destinations = view
+    small1, medium1 = a & destinations[1], b & destinations[2]
+    small2, medium2 = d & destinations[1], e & destinations[2]
+    movement = constants.ALLOW_MOVES
+    largest1 = (2 if rl or (movement and c) else
+                1 if rm or (movement and medium1) else
+                0 if rs or (movement and small1) else -1)
+    largest2 = (2 if ol or (movement and f) else
+                1 if om or (movement and medium2) else
+                0 if os or (movement and small2) else -1)
+    reachable1 = destinations[largest1] if largest1 >= 0 else 0
+    reachable2 = destinations[largest2] if largest2 >= 0 else 0
+    score = 14 * (one.bit_count() - two.bit_count())
+    score += 6 * (medium1.bit_count() - medium2.bit_count())
+    score += 16 * (c.bit_count() - f.bit_count())
+    score += 2 * (rs - os) + 6 * (rm - om) + 13 * (rl - ol)
+    score += 5 * ((one & ~reachable2).bit_count() - (two & ~reachable1).bit_count())
+    weights = (0, 5, 32, 175, 2200) if win_length == 4 else (0, 12, 155, 2200)
+    for line in lines:
+        own1, own2 = one & line, two & line
+        n1, n2 = own1.bit_count(), own2.bit_count()
+        if not own2 & ~reachable1:
+            score += weights[n1] // (1 + 2 * n2)
+        if not own1 & ~reachable2:
+            score -= weights[n2] // (1 + 2 * n1)
+    return score if player == 1 else -score
+
+
+EVALUATIONS = {
+    "balanced": balanced,
+    "pressure": pressure,
+    "mobility": mobility,
+    "feasible_fast": feasible_fast,
+}
