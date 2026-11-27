@@ -1,14 +1,27 @@
+"""Time-bounded alpha-beta agent. This is the complete submission file.
+
+The search uses six bitboards, retaining covered pieces, and exact one-move
+win detection. No framework state is changed and no external data is needed.
+"""
+import time
+
 from agents.agent import Agent
 from store import register_agent
 from helpers import Move, LINES, get_valid_moves
 import constants
 
+
 _MATE = 100000
 _INFINITY = 200000
 
 
+class _SearchTimeout(Exception):
+    """Unwind an incomplete iteration without losing the last completed one."""
+
+
 class _ProvenFork(Exception):
-    pass
+    """End root search after proving a win against every legal response."""
+
 
 @register_agent("student_agent")
 class StudentAgent(Agent):
@@ -16,18 +29,24 @@ class StudentAgent(Agent):
         super().__init__()
         self.name = "StudentAgent"
         self.turn = 0
+        self.time_budget = 1.60
         self.max_depth = 64
         self.use_ordering = True
+        self.use_tt = True
         self.quiescence_depth = 1
         self.use_pvs = True
         self.use_history = True
         self.use_killers = True
+        self.persist_tt = True
         self.repetition_mode = "escape"
         self.use_lmr = False
         self.eval_style = "mobility"
         self.use_forks = True
-        self.lazy_generate = True
         self.lazy_pv = True
+        self.lazy_generate = True
+        self.durable_tt = True
+        self.tt_capacity = 100000
+        self.pv_moves = {}
         self.use_eval_cache = True
         self.eval_cache = {}
         self.eval_cache_hits = 0
@@ -36,8 +55,6 @@ class StudentAgent(Agent):
         self.killers = {}
         self.visits = {}
         self.tt = {}
-        self.pv_moves = {}
-        self.generated = 0
         self.last_stats = {}
 
     def _setup(self, board):
@@ -104,6 +121,7 @@ class StudentAgent(Agent):
                 bit = targets & -targets
                 targets ^= bit
                 suffix = ((bit.bit_length() - 1) << 5) | (size << 9)
+                # A source cannot be a destination: it already has this size.
                 result.extend(suffix | src for src in source_codes)
         return result
 
@@ -186,7 +204,6 @@ class StudentAgent(Agent):
                         return move
         return None
 
-
     def _evaluate(self, state, player, view):
         if not self.use_eval_cache:
             return self._static_evaluate(state, player, view)
@@ -213,6 +230,7 @@ class StudentAgent(Agent):
         weights = (0, 5, 28, 140, 1600)
         for line in self.lines:
             n1, n2 = (one & line).bit_count(), (two & line).bit_count()
+            # A large enemy piece cannot be gobbled; smaller blockers can.
             if not line & state[5]:
                 score += weights[n1] // (1 + 2 * n2)
             if not line & state[2]:
@@ -263,8 +281,8 @@ class StudentAgent(Agent):
         return True
 
     def _check_time(self):
-        """placeholder for time-limit enforcement during search integration"""
-        pass
+        if time.perf_counter() >= self.deadline:
+            raise _SearchTimeout
 
     def _ordered(self, state, player, view, preferred):
         moves = self._moves(state, player, view)
@@ -280,8 +298,6 @@ class StudentAgent(Agent):
         if self.use_ordering or preferred is not None:
             children.sort(key=lambda item: item[0], reverse=True)
         return children
-
-
 
     def _move_order(self, state, player, view, preferred, ply):
         """Order integer moves; construct and evaluate children only on demand."""
@@ -354,6 +370,20 @@ class StudentAgent(Agent):
         exposed = view[2][size + 1] if size < 2 else self.playable
         return bool(state[offset + size] & exposed & (1 << src))
 
+    def _tt_key(self, state, player, depth, ply, qleft):
+        # Exact depth prevents a deeper cached subtree from silently extending
+        # a shallower node's horizon past the bound used to ignore the cap.
+        far = self.allow_moves and constants.MAX_PLIES - ply > max(0, depth) + qleft + 1
+        return (state, player, -1 if far else ply, qleft, depth)
+
+    @staticmethod
+    def _relative_score(value, ply):
+        return value + ply if value > _MATE // 2 else value - ply if value < -_MATE // 2 else value
+
+    @staticmethod
+    def _absolute_score(value, ply):
+        return value - ply if value > _MATE // 2 else value + ply if value < -_MATE // 2 else value
+
     def _search(self, state, player, depth, alpha, beta, ply, qleft, view=None):
         self.nodes += 1
         if self.nodes & 63 == 0:
@@ -372,22 +402,44 @@ class StudentAgent(Agent):
                 return 0
             return -self._search(state, 3 - player, depth - 1, -beta, -alpha,
                                  ply + 1, qleft, view)
-        if self._winning_move(state, player, view) is not None:
+        winning = self._winning_move(state, player, view)
+        if winning is not None:
             return _MATE - ply - 1
+        key = self._tt_key(state, player, depth, ply, qleft) if self.durable_tt else (state, player, ply, qleft)
         if depth <= 0:
+            # Extend only positions where a real one-move threat must be met.
             if qleft <= 0 or self._winning_move(state, 3 - player, view) is None:
                 self.leaves += 1
                 return self._evaluate(state, player, view)
             qleft -= 1
             self.extensions += 1
-        moves = self._move_order(state, player, view, None, ply)
-        best = -_INFINITY
+        entry = self.tt.get(key) if self.use_tt else None
+        preferred = self.pv_moves.get((state, player)) if self.durable_tt else None
+        alpha_original, beta_original = alpha, beta
+        if entry:
+            previous_depth, value, flag, preferred = entry[:4]
+            if self.durable_tt:
+                value = self._absolute_score(value, ply)
+            if previous_depth == depth or (not self.durable_tt and previous_depth >= depth):
+                self.tt_hits += 1
+                if self.durable_tt and entry[4] != self.turn:
+                    self.tt[key] = entry[:4] + (self.turn,)
+                if flag == 0:
+                    return value
+                if flag == 1:
+                    alpha = max(alpha, value)
+                else:
+                    beta = min(beta, value)
+                if alpha >= beta:
+                    return value
+        moves = self._move_order(state, player, view, preferred, ply)
+        best, best_move = -_INFINITY, None
         for index, move in enumerate(moves):
             child = self._play(state, player, move)
             child_view = self._view(child)
             next_depth = depth - 1
             reduced = (self.use_lmr and depth >= 3 and index >= 5 and
-                       not view[2 - player] & (1 << ((move >> 5) & 15)) and
+                       move != preferred and not view[2 - player] & (1 << ((move >> 5) & 15)) and
                        view[player - 1].bit_count() < self.win_length - 1 and
                        view[2 - player].bit_count() < self.win_length - 1)
             if index and (self.use_pvs or reduced):
@@ -402,7 +454,8 @@ class StudentAgent(Agent):
             else:
                 value = -self._search(child, 3 - player, next_depth, -beta, -alpha,
                                       ply + 1, qleft, child_view)
-            best = max(best, value)
+            if value > best:
+                best, best_move = value, move
             alpha = max(alpha, value)
             if alpha >= beta:
                 self.cutoffs += 1
@@ -410,105 +463,142 @@ class StudentAgent(Agent):
                     old = self.killers.get(ply, ())
                     self.killers[ply] = (move,) + tuple(m for m in old if m != move)[:1]
                 if self.use_history:
-                    self.history[player][move] = min(
-                        100000, self.history[player][move] + max(1, depth) ** 2)
+                    self.history[player][move] = min(100000, self.history[player][move] + max(1, depth) ** 2)
                 break
+        if self.use_tt and (len(self.tt) < self.tt_capacity or key in self.tt):
+            flag = 2 if best <= alpha_original else (1 if best >= beta_original else 0)
+            if self.durable_tt:
+                self.tt[key] = (depth, self._relative_score(best, ply), flag, best_move, self.turn)
+                if len(self.pv_moves) < 40000 or (state, player) in self.pv_moves:
+                    self.pv_moves[(state, player)] = best_move
+            else:
+                self.tt[key] = (depth, best, flag, best_move)
         return best
 
     def step(self, board, reserves, player, opponent):
+        start = time.perf_counter()
+        self.deadline = start + min(self.time_budget, constants.STEP_TIME_LIMIT * 0.80)
         legal = get_valid_moves(board, reserves, player)
-        fallback = legal[0]
+        fallback = legal[0]  # The referee calls step only when a legal move exists.
         self._setup(board)
         state = self._encode(board, reserves)
         view = self._view(state)
         repeated = self.seen_roots.get(state, 0) > 0
         self.seen_roots[state] = self.seen_roots.get(state, 0) + 1
-        ply = (2 * self.turn + player - 1 if self.allow_moves
-               else sum(piece.bit_count() for piece in state[:6]))
+        # With movement enabled there are no passes. In the placement-only
+        # variant, every earlier successful turn placed exactly one piece.
+        if self.allow_moves:
+            ply = 2 * self.turn + player - 1
+        else:
+            ply = sum(piece.bit_count() for piece in state[:6])
         self.turn += 1
+        if not self.persist_tt:
+            self.tt = {}
+            self.pv_moves = {}
+        elif self.durable_tt:
+            if len(self.tt) > self.tt_capacity * 0.8:
+                self.tt = {key: value for key, value in self.tt.items()
+                           if value[4] >= self.turn - 2 and (key[2] < 0 or key[2] >= ply)}
+                if len(self.tt) > self.tt_capacity * 0.8:
+                    self.tt = dict(list(self.tt.items())[-self.tt_capacity // 2:])
+            if len(self.pv_moves) >= 40000:
+                self.pv_moves.clear()
+        elif len(self.tt) > 45000:
+            self.tt = {key: value for key, value in self.tt.items() if key[2] >= ply}
+            if len(self.tt) > 45000:
+                self.tt.clear()
         self.killers = {}
         if self.use_history:
             self.history = [[value // 2 for value in row] for row in self.history]
         self.nodes = self.generated = self.leaves = 0
         self.eval_cache_hits = 0
-        self.cutoffs = self.extensions = 0
+        if len(self.eval_cache) >= 50000:
+            self.eval_cache = dict(list(self.eval_cache.items())[-25000:])
+        self.cutoffs = self.tt_hits = self.extensions = 0
+        self.forks_proved = 0
         completed_depth, score = 0, 0
         best = None
         winning = self._winning_move(state, player, view)
         if winning is not None:
             best, score = winning, _MATE - ply - 1
         else:
-            children = self._ordered(state, player, view, None)
-            if self.repetition_mode == "order":
-                children.sort(
-                    key=lambda item: (item[0], -self.visits.get(item[2], 0)),
-                    reverse=True)
-            safe = []
-            for _, move, child, child_view in children:
-                winner = self._winner(child_view, player)
-                if winner == opponent:
-                    continue
-                if (ply + 1 >= constants.MAX_PLIES or
-                        self._winning_move(child, opponent, child_view) is None):
-                    safe.append((move, child, child_view))
-                    if best is None:
-                        best = move
-            if not safe:
-                safe = [(move, child, child_view)
-                        for _, move, child, child_view in children]
-            if best is None:
-                best = safe[0][0]
             try:
+                children = self._ordered(state, player, view, None)
+                if self.repetition_mode == "order":
+                    children.sort(key=lambda item: (item[0], -self.visits.get(item[2], 0)), reverse=True)
+                # Finish a cheap exact safety pass before any deep search.
+                safe = []
+                for item in children:
+                    self._check_time()
+                    _, move, child, child_view = item
+                    winner = self._winner(child_view, player)
+                    if winner == opponent:
+                        continue
+                    if ply + 1 >= constants.MAX_PLIES or self._winning_move(child, opponent, child_view) is None:
+                        safe.append(item)
+                        if best is None:
+                            best = move
+                if not safe:
+                    safe = children
+                if best is None:
+                    best = safe[0][1]
                 if self.use_forks:
-                    for move, child, child_view in safe:
+                    for _, move, child, child_view in safe:
                         targets = self._threat_targets(child_view, player)
                         if targets and targets & (targets - 1):
                             if self._forced_fork(child, player, child_view, ply + 1):
                                 best, score = move, _MATE - ply - 3
+                                self.forks_proved = 1
                                 raise _ProvenFork
                 for depth in range(1, min(self.max_depth, constants.MAX_PLIES - ply) + 1):
+                    self._check_time()
                     alpha, candidate, iteration_score = -_INFINITY, best, -_INFINITY
                     if self.repetition_mode == "escape" and repeated:
-                        ordered = sorted(
-                            safe,
-                            key=lambda item: (-self.visits.get(item[1], 0),
-                                              item[0] == best),
-                            reverse=True)
+                        # Ordering changes only. Bound-equal later moves never
+                        # displace the first exact score in a completed search.
+                        ordered = sorted(safe, key=lambda item: (
+                            -self.visits.get(item[2], 0), item[1] == best), reverse=True)
                     else:
-                        ordered = sorted(
-                            safe, key=lambda item: item[0] == best, reverse=True)
-                    for index, (move, child, child_view) in enumerate(ordered):
+                        ordered = sorted(safe, key=lambda item: item[1] == best, reverse=True)
+                    for index, (_, move, child, child_view) in enumerate(ordered):
+                        self._check_time()
                         if index and self.use_pvs:
-                            value = -self._search(
-                                child, opponent, depth - 1, -alpha - 1, -alpha,
-                                ply + 1, self.quiescence_depth, child_view)
+                            value = -self._search(child, opponent, depth - 1,
+                                                  -alpha - 1, -alpha, ply + 1,
+                                                  self.quiescence_depth, child_view)
                             if value > alpha:
-                                value = -self._search(
-                                    child, opponent, depth - 1, -_INFINITY, -alpha,
-                                    ply + 1, self.quiescence_depth, child_view)
+                                value = -self._search(child, opponent, depth - 1,
+                                                      -_INFINITY, -alpha, ply + 1,
+                                                      self.quiescence_depth, child_view)
                         else:
-                            value = -self._search(
-                                child, opponent, depth - 1, -_INFINITY, -alpha,
-                                ply + 1, self.quiescence_depth, child_view)
+                            value = -self._search(child, opponent, depth - 1,
+                                                  -_INFINITY, -alpha, ply + 1,
+                                                  self.quiescence_depth, child_view)
                         if value > iteration_score:
                             iteration_score, candidate = value, move
                         alpha = max(alpha, value)
                     best, score, completed_depth = candidate, iteration_score, depth
                     if abs(score) > _MATE // 2:
                         break
-            except _ProvenFork:
+            except (_SearchTimeout, _ProvenFork):
                 pass
         self.last_stats = {
             "depth": completed_depth, "nodes": self.nodes,
             "generated": self.generated, "leaves": self.leaves,
-            "cutoffs": self.cutoffs, "extensions": self.extensions,
-            "score": score,
+            "cutoffs": self.cutoffs, "tt_hits": self.tt_hits,
+            "extensions": self.extensions, "tt_entries": len(self.tt),
+            "score": score, "seconds": time.perf_counter() - start,
+            "forks_proved": self.forks_proved,
+            "eval_cache_hits": self.eval_cache_hits,
+            "eval_cache_entries": len(self.eval_cache),
         }
         move = self._decode(best) if best is not None else fallback
         if best is not None:
             chosen = self._play(state, player, best)
             self.visits[chosen] = self.visits.get(chosen, 0) + 1
+        # This boundary check also protects against accidental encoding errors.
         return move if move in legal else fallback
+
 
 def _can_fill(missing, line, sources, reserves, destinations, friendly_under):
     """Cheap near-line feasibility, excluding moves that vacate that line.
@@ -524,6 +614,7 @@ move with the actual opponent-first terminal rule.
             if sources[size] & (~line | friendly_under[size]):
                 return True
     return False
+
 
 def _score(state, player, view, lines, win_length, style):
     a, b, c, d, e, f, rs, rm, rl, os, om, ol = state
@@ -621,6 +712,7 @@ def _score(state, player, view, lines, win_length, style):
             score += count * (int(bool(reserve1[size])) + sources1[size].bit_count()
                               - int(bool(reserve2[size])) - sources2[size].bit_count())
     return score if player == 1 else -score
+
 
 def balanced(state, player, view, lines, win_length):
     return _score(state, player, view, lines, win_length, 0)
