@@ -4,26 +4,41 @@ from helpers import Move, LINES, get_valid_moves
 import constants
 
 _MATE = 100000
+_INFINITY = 200000
+
+
+class _ProvenFork(Exception):
+    pass
 
 @register_agent("student_agent")
 class StudentAgent(Agent):
     def __init__(self):
         super().__init__()
         self.name = "StudentAgent"
+        self.turn = 0
+        self.max_depth = 64
         self.use_ordering = True
+        self.quiescence_depth = 1
+        self.use_pvs = True
         self.use_history = True
         self.use_killers = True
+        self.repetition_mode = "escape"
+        self.use_lmr = False
         self.eval_style = "mobility"
+        self.use_forks = True
         self.lazy_generate = True
         self.lazy_pv = True
         self.use_eval_cache = True
         self.eval_cache = {}
         self.eval_cache_hits = 0
+        self.seen_roots = {}
         self.history = [[0] * 1536 for _ in range(3)]
         self.killers = {}
+        self.visits = {}
         self.tt = {}
         self.pv_moves = {}
         self.generated = 0
+        self.last_stats = {}
 
     def _setup(self, board):
         self.allow_moves = constants.ALLOW_MOVES
@@ -339,16 +354,161 @@ class StudentAgent(Agent):
         exposed = view[2][size + 1] if size < 2 else self.playable
         return bool(state[offset + size] & exposed & (1 << src))
 
+    def _search(self, state, player, depth, alpha, beta, ply, qleft, view=None):
+        self.nodes += 1
+        if self.nodes & 63 == 0:
+            self._check_time()
+        if view is None:
+            view = self._view(state)
+        winner = self._winner(view, 3 - player)
+        if winner:
+            return (_MATE - ply) if winner == player else (ply - _MATE)
+        if ply >= constants.MAX_PLIES:
+            return 0
+        if not self._has_moves(state, player, view):
+            if self.allow_moves:
+                return ply - _MATE
+            if not self._has_moves(state, 3 - player, view):
+                return 0
+            return -self._search(state, 3 - player, depth - 1, -beta, -alpha,
+                                 ply + 1, qleft, view)
+        if self._winning_move(state, player, view) is not None:
+            return _MATE - ply - 1
+        if depth <= 0:
+            if qleft <= 0 or self._winning_move(state, 3 - player, view) is None:
+                self.leaves += 1
+                return self._evaluate(state, player, view)
+            qleft -= 1
+            self.extensions += 1
+        moves = self._move_order(state, player, view, None, ply)
+        best = -_INFINITY
+        for index, move in enumerate(moves):
+            child = self._play(state, player, move)
+            child_view = self._view(child)
+            next_depth = depth - 1
+            reduced = (self.use_lmr and depth >= 3 and index >= 5 and
+                       not view[2 - player] & (1 << ((move >> 5) & 15)) and
+                       view[player - 1].bit_count() < self.win_length - 1 and
+                       view[2 - player].bit_count() < self.win_length - 1)
+            if index and (self.use_pvs or reduced):
+                value = -self._search(child, 3 - player, next_depth - int(reduced),
+                                      -alpha - 1, -alpha, ply + 1, qleft, child_view)
+                if reduced and value > alpha:
+                    value = -self._search(child, 3 - player, next_depth,
+                                          -alpha - 1, -alpha, ply + 1, qleft, child_view)
+                if alpha < value < beta:
+                    value = -self._search(child, 3 - player, next_depth, -beta, -alpha,
+                                          ply + 1, qleft, child_view)
+            else:
+                value = -self._search(child, 3 - player, next_depth, -beta, -alpha,
+                                      ply + 1, qleft, child_view)
+            best = max(best, value)
+            alpha = max(alpha, value)
+            if alpha >= beta:
+                self.cutoffs += 1
+                if self.use_killers:
+                    old = self.killers.get(ply, ())
+                    self.killers[ply] = (move,) + tuple(m for m in old if m != move)[:1]
+                if self.use_history:
+                    self.history[player][move] = min(
+                        100000, self.history[player][move] + max(1, depth) ** 2)
+                break
+        return best
+
     def step(self, board, reserves, player, opponent):
+        legal = get_valid_moves(board, reserves, player)
+        fallback = legal[0]
         self._setup(board)
         state = self._encode(board, reserves)
         view = self._view(state)
-        legal = get_valid_moves(board, reserves, player)
-        for code in self._moves(state, player, view):
-            candidate = self._decode(code)
-            if candidate in legal:
-                return candidate
-        return legal[0]
+        repeated = self.seen_roots.get(state, 0) > 0
+        self.seen_roots[state] = self.seen_roots.get(state, 0) + 1
+        ply = (2 * self.turn + player - 1 if self.allow_moves
+               else sum(piece.bit_count() for piece in state[:6]))
+        self.turn += 1
+        self.killers = {}
+        if self.use_history:
+            self.history = [[value // 2 for value in row] for row in self.history]
+        self.nodes = self.generated = self.leaves = 0
+        self.eval_cache_hits = 0
+        self.cutoffs = self.extensions = 0
+        completed_depth, score = 0, 0
+        best = None
+        winning = self._winning_move(state, player, view)
+        if winning is not None:
+            best, score = winning, _MATE - ply - 1
+        else:
+            children = self._ordered(state, player, view, None)
+            if self.repetition_mode == "order":
+                children.sort(
+                    key=lambda item: (item[0], -self.visits.get(item[2], 0)),
+                    reverse=True)
+            safe = []
+            for _, move, child, child_view in children:
+                winner = self._winner(child_view, player)
+                if winner == opponent:
+                    continue
+                if (ply + 1 >= constants.MAX_PLIES or
+                        self._winning_move(child, opponent, child_view) is None):
+                    safe.append((move, child, child_view))
+                    if best is None:
+                        best = move
+            if not safe:
+                safe = [(move, child, child_view)
+                        for _, move, child, child_view in children]
+            if best is None:
+                best = safe[0][0]
+            try:
+                if self.use_forks:
+                    for move, child, child_view in safe:
+                        targets = self._threat_targets(child_view, player)
+                        if targets and targets & (targets - 1):
+                            if self._forced_fork(child, player, child_view, ply + 1):
+                                best, score = move, _MATE - ply - 3
+                                raise _ProvenFork
+                for depth in range(1, min(self.max_depth, constants.MAX_PLIES - ply) + 1):
+                    alpha, candidate, iteration_score = -_INFINITY, best, -_INFINITY
+                    if self.repetition_mode == "escape" and repeated:
+                        ordered = sorted(
+                            safe,
+                            key=lambda item: (-self.visits.get(item[1], 0),
+                                              item[0] == best),
+                            reverse=True)
+                    else:
+                        ordered = sorted(
+                            safe, key=lambda item: item[0] == best, reverse=True)
+                    for index, (move, child, child_view) in enumerate(ordered):
+                        if index and self.use_pvs:
+                            value = -self._search(
+                                child, opponent, depth - 1, -alpha - 1, -alpha,
+                                ply + 1, self.quiescence_depth, child_view)
+                            if value > alpha:
+                                value = -self._search(
+                                    child, opponent, depth - 1, -_INFINITY, -alpha,
+                                    ply + 1, self.quiescence_depth, child_view)
+                        else:
+                            value = -self._search(
+                                child, opponent, depth - 1, -_INFINITY, -alpha,
+                                ply + 1, self.quiescence_depth, child_view)
+                        if value > iteration_score:
+                            iteration_score, candidate = value, move
+                        alpha = max(alpha, value)
+                    best, score, completed_depth = candidate, iteration_score, depth
+                    if abs(score) > _MATE // 2:
+                        break
+            except _ProvenFork:
+                pass
+        self.last_stats = {
+            "depth": completed_depth, "nodes": self.nodes,
+            "generated": self.generated, "leaves": self.leaves,
+            "cutoffs": self.cutoffs, "extensions": self.extensions,
+            "score": score,
+        }
+        move = self._decode(best) if best is not None else fallback
+        if best is not None:
+            chosen = self._play(state, player, best)
+            self.visits[chosen] = self.visits.get(chosen, 0) + 1
+        return move if move in legal else fallback
 
 def _can_fill(missing, line, sources, reserves, destinations, friendly_under):
     """Cheap near-line feasibility, excluding moves that vacate that line.
